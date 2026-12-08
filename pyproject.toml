@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "remoteaccessaudit"
+version = "1.0.0"
+description = "Find remote-control services that hand over a desktop too easily: VNC servers without a password (confirmed up to the desktop name), VNC's 8-character DES password scheme, VeNCrypt clear-text logins, X11 displays that accept any client, and third-party remote-administration tools listening on the LAN — without trying a single password."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "BegdeBekir"}]
+keywords = ["pentest", "security", "network", "vnc", "x11", "remote-desktop", "radmin", "teamviewer", "citrix"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "Topic :: System :: Networking",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/BegdeBekir/RemoteAccessAudit"
+Issues = "https://github.com/BegdeBekir/RemoteAccessAudit/issues"
+
+[project.scripts]
+remoteaccessaudit = "remoteaccessaudit.cli:main"
+
+[tool.setuptools]
+packages = ["remoteaccessaudit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
