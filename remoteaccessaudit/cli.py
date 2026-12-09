@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import re
 import socket
+import ssl
 import struct
 
 from . import __version__
@@ -55,16 +56,70 @@ def recv_exact(s, n):
 
 # --- VNC ----------------------------------------------------------------------------------------------------------------
 
-def vnc_probe(host, port, timeout, confirm=True):
-    """{'version', 'types', 'vencrypt', 'no_auth_confirmed', 'desktop', 'error'} or None when not RFB."""
+RFB_SERVERS = {(3, 4): "UltraVNC (likely)", (3, 6): "UltraVNC (likely)", (3, 14): "UltraVNC (likely)", (3, 16): "UltraVNC (likely)",
+               (3, 889): "Apple Remote Desktop / macOS Screen Sharing", (4, 0): "RealVNC Enterprise 4.x", (4, 1): "RealVNC 4.1+",
+               (5, 0): "RealVNC 5+"}
+TIGHT_NO_AUTH = {"NOAUTH"}
+SPICE_ERRORS = {0: "OK", 1: "ERROR", 2: "INVALID_MAGIC", 3: "INVALID_DATA", 4: "VERSION_MISMATCH", 5: "NEED_SECURED",
+                6: "NEED_UNSECURED", 7: "PERMISSION_DENIED", 8: "BAD_CONNECTION_ID", 9: "CHANNEL_NOT_AVAILABLE"}
+
+
+def spice_probe(host, port, timeout):
+    """SPICE link handshake for the main channel (the client speaks first; no ticket is sent)."""
     s = connect(host, port, timeout)
     try:
-        hello = recv_exact(s, 12)
+        mess = struct.pack("<IBBIII", 0, 1, 0, 1, 0, 18) + struct.pack("<I", 0x0F)     # common caps: auth selection, spice, sasl, mini header
+        s.sendall(b"REDQ" + struct.pack("<III", 2, 2, len(mess)) + mess)
+        hdr = recv_exact(s, 16)
+        if hdr[:4] != b"REDQ":
+            return None
+        major, minor, size = struct.unpack("<III", hdr[4:16])
+        body = recv_exact(s, min(size, 4096))
+        err = struct.unpack_from("<I", body, 0)[0]
+        caps = []
+        if err == 0 and len(body) >= 178:
+            ncommon, _nchan, off = struct.unpack_from("<III", body, 166)
+            if ncommon and off + 4 <= len(body):
+                w = struct.unpack_from("<I", body, off)[0]
+                caps = [n for b, n in ((1, "spice ticket"), (2, "SASL")) if w & (1 << b)]
+        return {"version": "%d.%d" % (major, minor), "error": SPICE_ERRORS.get(err, str(err)), "auth": caps}
+    finally:
+        s.close()
+
+
+def tight_caps(s, info):
+    s.sendall(bytes([16]))
+    nt = struct.unpack(">I", recv_exact(s, 4))[0]
+    if nt > 64:
+        return
+    recv_exact(s, 16 * nt)
+    if nt:
+        s.sendall(bytes(4))                               # NOTUNNEL
+    na = struct.unpack(">I", recv_exact(s, 4))[0]
+    for _ in range(min(na, 64)):
+        cap = recv_exact(s, 16)
+        info["tight"].append(cap[8:16].decode("latin-1").rstrip("_ "))
+
+
+def vnc_probe(host, port, timeout, confirm=True):
+    """{'version', 'types', 'vencrypt', 'no_auth_confirmed', 'desktop', 'error'} or None when not RFB. A port that stays
+    silent (SPICE waits for the client) is tried as SPICE: {'spice': {...}}."""
+    s = connect(host, port, timeout)
+    try:
+        try:
+            s.settimeout(min(timeout, 3.0))
+            hello = recv_exact(s, 12)
+        except socket.timeout:
+            s.close()
+            sp = spice_probe(host, port, timeout)
+            return {"spice": sp} if sp else None
+        s.settimeout(timeout)
         m = re.match(rb"RFB (\d{3})\.(\d{3})\n", hello)
         if not m:
             return None
         major, minor = int(m.group(1)), int(m.group(2))
-        info = {"version": "%d.%d" % (major, minor), "types": [], "vencrypt": [], "no_auth_confirmed": False, "desktop": "", "error": ""}
+        info = {"version": "%d.%d" % (major, minor), "types": [], "vencrypt": [], "tight": [], "no_auth_confirmed": False, "desktop": "",
+                "error": "", "server": RFB_SERVERS.get((major, minor), "")}
         if (major, minor) < (3, 7) or minor in (5,):
             s.sendall(b"RFB 003.003\n")
             t = struct.unpack(">I", recv_exact(s, 4))[0]
@@ -92,6 +147,11 @@ def vnc_probe(host, port, timeout, confirm=True):
                     info["error"] = "SecurityResult %d" % res
                     return info
             _client_init(s, info)
+        elif 16 in info["types"]:                         # Tight: tunnel list, then the authentication capabilities
+            try:
+                tight_caps(s, info)
+            except (OSError, struct.error) as e:
+                core.debug("%s:%d Tight: %s" % (host, port, e))
         elif 19 in info["types"]:
             s.sendall(b"\x13")
             ver = recv_exact(s, 2)
@@ -155,6 +215,22 @@ def tool_probe(host, port, timeout):
                 confirmed = b"ICA" in s.recv(64)
             except socket.timeout:
                 pass
+        elif real == 5938:                                 # TeamViewer packets start with the 0x17 0x24 magic
+            s.sendall(b"\x17\x24\x10\x04\x00\x00\x00\x00\x00")
+            try:
+                confirmed = s.recv(16).startswith(b"\x17\x24")
+            except socket.timeout:
+                pass
+        elif real == 7070:                                 # AnyDesk: TLS with a self-signed 'AnyDesk Client' certificate
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            try:
+                t = ctx.wrap_socket(s)
+                confirmed = b"AnyDesk" in (t.getpeercert(binary_form=True) or b"")
+                t.close()
+            except (ssl.SSLError, OSError):
+                pass
         elif real == 4899:
             s.sendall(b"\x01\x00\x00\x00\x01\x00\x00\x00\x08\x08")
             try:
@@ -201,20 +277,35 @@ def audit(target, args):
     if info is None:
         return None
     row = {"host": host, "port": port, "service": "", "auth": "", "detail": ""}
+    if kind == "vnc" and "spice" in info:
+        sp = info["spice"]
+        row.update(service="SPICE %s" % sp["version"], auth=", ".join(sp["auth"]) or sp["error"])
+        if sp["error"] == "NEED_SECURED":
+            row["detail"] = "TLS port required"
+        elif not args.no_exposure_finding:
+            add("spice-plain", "medium", "SPICE console on a plain (unencrypted) port", "%s accepts a SPICE link on the plain port "
+                "(auth: %s): the VM console — keyboard, screen, and the ticket (password) if one is set — crosses the network "
+                "unencrypted, and the hypervisor may run it without any ticket (disable-ticketing)." % (hp, ", ".join(sp["auth"]) or "-"),
+                sp, "Use the TLS port only (QEMU tls-port, libvirt spice_tls), require tickets or SASL, and limit console ports to "
+                "management networks.")
+        return [row], F
     if kind == "vnc":
         types = [SEC_TYPES.get(t, str(t)) for t in info["types"]]
         sub = [VENCRYPT.get(t, str(t)) for t in info["vencrypt"]]
-        shown = [("VeNCrypt (%s)" % "/".join(sub)) if (t == "VeNCrypt" and sub) else t for t in types]
-        row.update(service="VNC (RFB %s)" % info["version"], auth=", ".join(shown) or info["error"],
+        shown = [("VeNCrypt (%s)" % "/".join(sub)) if (t == "VeNCrypt" and sub) else
+                 ("Tight (%s)" % "/".join(info["tight"])) if (t == "Tight" and info["tight"]) else t for t in types]
+        row.update(service="VNC (RFB %s%s)" % (info["version"], ", " + info["server"] if info["server"] else ""), auth=", ".join(shown) or info["error"],
                    detail=("desktop '%s' %s" % (info["desktop"], info.get("geometry", ""))).strip() if info["no_auth_confirmed"] else "")
         ev = dict(info, types=types, vencrypt=sub)
-        if 1 in info["types"] or (set(info["vencrypt"]) & NO_AUTH_SUBTYPES):
+        tight_none = bool(set(info["tight"]) & TIGHT_NO_AUTH)
+        if 1 in info["types"] or (set(info["vencrypt"]) & NO_AUTH_SUBTYPES) or tight_none:
             confirmed = info["no_auth_confirmed"]
             add("vnc-no-auth", "critical", "VNC without authentication", "%s offers %s%s: anyone on the network can view and control "
-                "the desktop." % (hp, "security type None" if 1 in info["types"] else "VeNCrypt " + "/".join(VENCRYPT[t] for t in set(info["vencrypt"]) & NO_AUTH_SUBTYPES),
+                "the desktop." % (hp, "security type None" if 1 in info["types"] else "Tight authentication NOAUTH" if tight_none else
+                                  "VeNCrypt " + "/".join(VENCRYPT[t] for t in set(info["vencrypt"]) & NO_AUTH_SUBTYPES),
                                   " — confirmed: ServerInit returned desktop '%s'" % info["desktop"] if confirmed else ""), ev,
                 "Require a password (and preferably OS / TLS authentication); bind VNC to localhost and tunnel it over SSH.")
-        if 2 in info["types"] or (set(info["vencrypt"]) & {2, 258, 261}):
+        if 2 in info["types"] or (set(info["vencrypt"]) & {2, 258, 261}) or "VNCAUTH" in info["tight"]:
             add("vnc-password-auth", "medium", "VNC password authentication (DES, 8 characters)", "%s uses classic VNC authentication: "
                 "the password is truncated to 8 characters, there are no user names, and a captured challenge / response can be "
                 "cracked offline.%s" % (hp, "" if 2 not in info["types"] else " Many servers also have no lockout."), ev,

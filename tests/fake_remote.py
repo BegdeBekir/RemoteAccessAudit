@@ -6,7 +6,19 @@ import struct
 import threading
 
 
-def vnc(version=b"RFB 003.008\n", types=(1,), name=b"legacy:1 (root)", vencrypt=(257, 256)):
+def spice(error=0, caps=0b0111):
+    """SPICE server: waits for the client's REDQ link message, answers a SpiceLinkReply."""
+    def h(c):
+        hdr = c.recv(16)
+        if hdr[:4] != b"REDQ":
+            return
+        c.recv(struct.unpack("<I", hdr[12:16])[0])
+        body = struct.pack("<I", error) + bytes(162) + struct.pack("<III", 1, 0, 178) + struct.pack("<I", caps)
+        c.sendall(b"REDQ" + struct.pack("<III", 2, 2, len(body)) + body)
+    return h
+
+
+def vnc(version=b"RFB 003.008\n", types=(1,), name=b"legacy:1 (root)", vencrypt=(257, 256), tight_none=False):
     def h(c):
         c.sendall(version)
         cv = c.recv(12)
@@ -29,6 +41,12 @@ def vnc(version=b"RFB 003.008\n", types=(1,), name=b"legacy:1 (root)", vencrypt=
         elif t == 2:
             c.sendall(b"\x11" * 16)  # challenge; the client never answers it
             c.recv(16)
+        elif t == 16:                                    # Tight: one tunnel (NOTUNNEL), then auth capabilities
+            c.sendall(struct.pack(">I", 1) + struct.pack(">I", 0) + b"TGHTNOTUNNEL")
+            c.recv(4)
+            caps = [(1, b"STDVNOAUTH__"), (2, b"STDVVNCAUTH_")] if tight_none else [(2, b"STDVVNCAUTH_")]
+            c.sendall(struct.pack(">I", len(caps)) + b"".join(struct.pack(">I", code) + sig for code, sig in caps))
+            c.recv(4)
         elif t == 19:
             c.sendall(b"\x00\x02")
             c.recv(2)
@@ -59,7 +77,7 @@ def radmin(c):
 
 
 SERVICES = {5900: vnc(), 5901: vnc(types=(2,)), 5902: vnc(types=(19,)), 5903: vnc(version=b"RFB 003.003\n", types=(2,)),
-            6000: x11, 1494: ica, 4899: radmin}
+            5904: vnc(types=(16,), tight_none=True), 5905: spice(), 6000: x11, 1494: ica, 4899: radmin}
 
 
 def serve(port, handler, bind="0.0.0.0"):

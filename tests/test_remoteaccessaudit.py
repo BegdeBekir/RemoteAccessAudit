@@ -143,3 +143,37 @@ def test_closed():
 def test_parser():
     a = cli.parser().parse_args(["10.0.0.1", "-p", "5900-5902"])
     assert a.ports == [5900, 5901, 5902] and not a.no_confirm
+
+
+# --- final pass: Tight sub-types, SPICE, RFB server hints, TeamViewer / AnyDesk confirmation ---------------------------
+
+def test_tight_noauth_and_vncauth():
+    c = checks(run(fr.vnc(types=(16,), tight_none=True), "vnc"))
+    assert "vnc-no-auth" in c and "Tight" in c["vnc-no-auth"].detail and "vnc-password-auth" in c
+    res = run(fr.vnc(types=(16,)), "vnc")
+    assert "Tight (VNCAUTH)" in res[0][0]["auth"] and "vnc-no-auth" not in checks(res)
+
+
+def test_rfb_server_hint():
+    res = run(fr.vnc(version=b"RFB 003.889\n", types=(2,)), "vnc")
+    assert "Apple" in res[0][0]["service"]
+
+
+def test_spice_plain_and_tls_only():
+    res = run(fr.spice(), "vnc", timeout=1.0)
+    assert res[0][0]["service"] == "SPICE 2.2" and res[0][0]["auth"] == "spice ticket, SASL" and "spice-plain" in checks(res)
+    res = run(fr.spice(error=5), "vnc", timeout=1.0)
+    assert res[0][0]["detail"] == "TLS port required" and res[1] == []
+
+
+def test_teamviewer_confirmed(monkeypatch):
+    def tv(c):
+        if c.recv(16).startswith(bytes([0x17, 0x24])):
+            c.sendall(bytes([0x17, 0x24, 0x11, 0x04, 0, 0, 0, 0, 0]))
+    s, port = serve(tv)
+    monkeypatch.setitem(cli.PORT_ALIAS, port, 5938)
+    try:
+        res = cli.audit(core.Target("127.0.0.1", port), args(protocol="tool"))
+        assert res[0][0]["service"] == "TeamViewer" and res[0][0]["detail"] == "confirmed by protocol"
+    finally:
+        s.close()
