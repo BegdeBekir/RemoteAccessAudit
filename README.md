@@ -4,6 +4,10 @@
 
 **Find remote-control services that hand over a desktop too easily: VNC servers without a password (confirmed up to the desktop name), VNC's 8-character DES password scheme, VeNCrypt clear-text logins, X11 displays that accept any client, and third-party remote-administration tools listening on the LAN — without trying a single password.**
 
+![RemoteAccessAudit — a real run](docs/demo.svg)
+
+<sub>A real run, recorded for this README — where it ran is in the window title and under [Tested against](#tested-against).</sub>
+
 VNC Tight security lists its authentication sub-types (NOAUTH counts as no authentication); the RFB version hints at
 the server (UltraVNC, RealVNC, macOS). A VNC-range port that stays silent is tried as SPICE (the client speaks first;
 no ticket is sent). TeamViewer (5938) and AnyDesk (7070, TLS certificate) are confirmed by protocol.
